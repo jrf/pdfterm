@@ -3676,11 +3676,13 @@ impl App {
             KeyCode::Esc => return Ok(true),
             KeyCode::Char('f') => self.open_picker(output)?,
             KeyCode::Char('D') => self.duplicate_tab(output)?,
-            KeyCode::Char('<') => {
+            // Shift-[ / Shift-] arrive as { / } or, from some terminals, as
+            // [ / ] with the Shift modifier.
+            KeyCode::Char(character) if character == '{' || (character == '[' && shift) => {
                 let active = self.session.active_tab;
                 self.move_tab(active, active.saturating_sub(1), output)?
             }
-            KeyCode::Char('>') => {
+            KeyCode::Char(character) if character == '}' || (character == ']' && shift) => {
                 let active = self.session.active_tab;
                 self.move_tab(active, active + 1, output)?
             }
@@ -7383,19 +7385,23 @@ mod tests {
     }
 
     #[test]
-    fn angle_brackets_move_the_active_tab() {
+    fn shifted_square_brackets_move_the_active_tab() {
         let (mut app, _files) = tabbed_app(&["a.pdf", "b.pdf", "c.pdf"]);
         let mut output = Vec::new();
         let shifted = |character| KeyEvent::new(KeyCode::Char(character), KeyModifiers::SHIFT);
-        app.handle_key(shifted('<'), &mut output).unwrap();
+        app.handle_key(shifted('{'), &mut output).unwrap();
         assert_eq!(tab_names(&app), ["a.pdf", "b.pdf", "c.pdf"]);
-        app.handle_key(shifted('>'), &mut output).unwrap();
+        app.handle_key(shifted('}'), &mut output).unwrap();
         assert_eq!(tab_names(&app), ["b.pdf", "a.pdf", "c.pdf"]);
         assert_eq!(app.session.active_tab, 1);
-        app.handle_key(shifted('>'), &mut output).unwrap();
-        app.handle_key(shifted('>'), &mut output).unwrap();
+        // Some terminals report Shift-] as ] with the Shift modifier.
+        app.handle_key(shifted(']'), &mut output).unwrap();
+        app.handle_key(shifted('}'), &mut output).unwrap();
         assert_eq!(tab_names(&app), ["b.pdf", "c.pdf", "a.pdf"]);
         assert_eq!(app.session.active_tab, 2);
+        app.handle_key(shifted('['), &mut output).unwrap();
+        assert_eq!(tab_names(&app), ["b.pdf", "a.pdf", "c.pdf"]);
+        assert_eq!(app.session.active_tab, 1);
     }
 
     #[test]

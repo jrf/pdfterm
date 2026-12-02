@@ -53,7 +53,7 @@ Press `?` for the full list in the viewer.
 | `Tab` / `Shift-Tab`, `]` / `[` | Next / previous tab |
 | `Alt-1` … `Alt-9` | Jump to a tab |
 | Click / middle-click a tab | Select / close it |
-| Drag a tab, `<` / `>` | Move the tab left / right |
+| Drag a tab, `{` / `}` (Shift-`[` / Shift-`]`) | Move the tab left / right |
 | `x` / `Alt`/`Option` + click | PDF-to-source navigation |
 | `q` | Leave link mode, or close the tab |
 | `Esc` | Leave link mode, close a pane, clear a filter, or exit |
