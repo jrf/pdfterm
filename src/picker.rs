@@ -1935,6 +1935,9 @@ pub(super) fn draw_help_menu(frame: &mut RatatuiFrame, theme: Palette) {
         ("g / G (pane)", "first/last"),
         ("Tab / Shift-Tab", "switch tabs"),
         ("Alt-1 … Alt-9", "select tab"),
+        ("Click tab", "select tab"),
+        ("Middle-click tab", "close tab"),
+        ("Drag tab / < / >", "move tab"),
     ];
     const VIEWER: &[(&str, &str)] = &[
         ("m", "fit page / width / height / content"),

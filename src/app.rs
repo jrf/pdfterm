@@ -374,6 +374,8 @@ struct App {
     missing_visible_page: Option<RenderKey>,
     pending_scale: Option<(RenderKey, FitMode, u16)>,
     canvas_viewport: Option<Viewport>,
+    // Held by id because the dragged tab changes index as it moves.
+    tab_drag: Option<DocumentId>,
     pending_vertical_scroll: i64,
     smooth_scroll_remaining: i64,
     smooth_scroll_tick: Instant,
@@ -1206,6 +1208,7 @@ impl App {
             missing_visible_page: None,
             pending_scale: None,
             canvas_viewport: None,
+            tab_drag: None,
             pending_vertical_scroll: 0,
             smooth_scroll_remaining: 0,
             smooth_scroll_tick: Instant::now(),
@@ -2812,7 +2815,13 @@ impl App {
     }
 
     fn handle_mouse(&mut self, mouse: MouseEvent, output: &mut impl Write) -> Result<(), AppError> {
+        if matches!(mouse.kind, MouseEventKind::Up(_) | MouseEventKind::Down(_)) {
+            self.tab_drag = None;
+        }
         if self.session.pending_open.is_some() {
+            return Ok(());
+        }
+        if self.handle_tab_bar_mouse(mouse, output)? {
             return Ok(());
         }
         let scroll = match mouse.kind {
@@ -2874,6 +2883,50 @@ impl App {
             self.close_link_picker(output)?;
         }
         self.follow_link(target, output)
+    }
+
+    /// Returns true when the event belonged to the tab bar or an active drag.
+    fn handle_tab_bar_mouse(
+        &mut self,
+        mouse: MouseEvent,
+        output: &mut impl Write,
+    ) -> Result<bool, AppError> {
+        if let Some(dragged) = self.tab_drag
+            && mouse.kind == MouseEventKind::Drag(MouseButton::Left)
+        {
+            if mouse.row == 0
+                && let Some(to) = self.tab_at_column(mouse.column)
+                && let Some(from) = self.tab_index(dragged)
+            {
+                self.move_tab(from, to, output)?;
+            }
+            return Ok(true);
+        }
+        // A picker or prompt owns the keyboard, and switching tabs under it
+        // would leave its pane drawn over the new document.
+        if mouse.row != 0
+            || self.session.tabs.len() < 2
+            || self.link_picker.is_some()
+            || self.search_picker.is_some()
+            || self.search_input.is_some()
+            || self.goto_input.is_some()
+            || self.label_query.is_some()
+        {
+            return Ok(false);
+        }
+        let tab = self.tab_at_column(mouse.column);
+        match (mouse.kind, tab) {
+            (MouseEventKind::Down(MouseButton::Left), Some(index)) => {
+                self.select_tab(index, output)?;
+                self.tab_drag = Some(self.session.tabs[index].document_id);
+            }
+            (MouseEventKind::Down(MouseButton::Middle), Some(index)) => {
+                self.close_tab(index, output)?;
+            }
+            (MouseEventKind::Down(_), None) => {}
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 
     fn follow_link(&mut self, target: LinkTarget, output: &mut impl Write) -> Result<(), AppError> {
@@ -3622,6 +3675,14 @@ impl App {
             KeyCode::Esc => return Ok(true),
             KeyCode::Char('f') => self.open_picker(output)?,
             KeyCode::Char('D') => self.duplicate_tab(output)?,
+            KeyCode::Char('<') if self.session.active_tab > 0 => {
+                let active = self.session.active_tab;
+                self.move_tab(active, active - 1, output)?
+            }
+            KeyCode::Char('>') => {
+                let active = self.session.active_tab;
+                self.move_tab(active, active + 1, output)?
+            }
             KeyCode::Tab => self.switch_tab(1, output)?,
             KeyCode::BackTab => self.switch_tab(-1, output)?,
             KeyCode::Char('+' | '=') => self.zoom_in(output)?,
@@ -5195,7 +5256,6 @@ impl App {
             return Ok(());
         }
         let theme = self.theme;
-        let columns = usize::from(columns);
         execute!(
             output,
             MoveTo(0, 0),
@@ -5203,29 +5263,14 @@ impl App {
             SetForegroundColor(theme.dark3),
             Clear(ClearType::CurrentLine)
         )?;
-        let mut used = 0;
-        for (index, tab) in self.session.tabs.iter().enumerate() {
-            let name = tab
-                .path
-                .file_name()
-                .map(|name| name.to_string_lossy())
-                .unwrap_or_else(|| tab.path.to_string_lossy());
-            let label = format!(" {}:{} ", index + 1, name);
-            let available = columns.saturating_sub(used);
-            if available == 0 {
-                break;
-            }
-            let label = truncate_right(&label, available);
-            if label.is_empty() {
-                break;
-            }
+        for (index, span) in self.tab_bar_layout(columns).iter().enumerate() {
             if index == self.session.active_tab {
                 execute!(
                     output,
                     SetBackgroundColor(theme.blue),
                     SetForegroundColor(theme.bg_dark),
                     SetAttribute(Attribute::Bold),
-                    Print(&label),
+                    Print(&span.label),
                     SetAttribute(Attribute::NormalIntensity)
                 )?;
             } else {
@@ -5233,10 +5278,9 @@ impl App {
                     output,
                     SetBackgroundColor(theme.bg),
                     SetForegroundColor(theme.dark3),
-                    Print(&label)
+                    Print(&span.label)
                 )?;
             }
-            used += Line::raw(label.as_str()).width();
         }
         execute!(
             output,
@@ -5244,6 +5288,21 @@ impl App {
             SetForegroundColor(theme.fg)
         )?;
         output.flush()
+    }
+
+    fn tab_bar_layout(&self, columns: u16) -> Vec<TabSpan> {
+        tab_bar_spans(
+            self.session.tabs.iter().map(|tab| tab.path.as_path()),
+            usize::from(columns),
+        )
+    }
+
+    fn tab_at_column(&self, column: u16) -> Option<usize> {
+        let columns = self.viewport().ok()?.columns;
+        let column = usize::from(column);
+        self.tab_bar_layout(columns)
+            .iter()
+            .position(|span| span.start <= column && column < span.end)
     }
 
     fn reset_render_state(&mut self) {
@@ -5748,6 +5807,55 @@ fn stale_status_row(previous: Option<u16>, current: u16) -> Option<u16> {
     previous.filter(|row| *row < current)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct TabSpan {
+    label: String,
+    start: usize,
+    end: usize,
+}
+
+/// Lays out the tab bar's labels left to right; drawing and pointer hit
+/// testing both use it so they cannot disagree about where a tab is.
+fn tab_bar_spans<'a>(paths: impl Iterator<Item = &'a Path>, columns: usize) -> Vec<TabSpan> {
+    let mut spans = Vec::new();
+    let mut used = 0;
+    for (index, path) in paths.enumerate() {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_else(|| path.to_string_lossy());
+        let available = columns.saturating_sub(used);
+        if available == 0 {
+            break;
+        }
+        let label = truncate_right(&format!(" {}:{} ", index + 1, name), available);
+        if label.is_empty() {
+            break;
+        }
+        let width = Line::raw(label.as_str()).width();
+        spans.push(TabSpan {
+            label,
+            start: used,
+            end: used + width,
+        });
+        used += width;
+    }
+    spans
+}
+
+/// Where the tab at `index` ends up after the tab at `from` moves to `to`.
+fn reordered_tab_index(index: usize, from: usize, to: usize) -> usize {
+    if index == from {
+        to
+    } else if from < index && index <= to {
+        index - 1
+    } else if to <= index && index < from {
+        index + 1
+    } else {
+        index
+    }
+}
+
 fn cycled_tab_index(active: usize, len: usize, direction: i32) -> usize {
     if direction > 0 {
         (active + 1) % len
@@ -5989,8 +6097,8 @@ mod tests {
         link_picker_link_at_position, link_picker_list_area, link_picker_panes,
         link_picker_visible_height, next_link_picker_layout, numbered_tab_index,
         outline_start_index, picker_color, picker_navigation_index, picker_rect,
-        render_timing_status, restore_link_picker_split, search_target_page,
-        show_link_picker_split, stale_status_row, stepped_zoom, synchronized_output,
+        render_timing_status, reordered_tab_index, restore_link_picker_split, search_target_page,
+        show_link_picker_split, stale_status_row, stepped_zoom, synchronized_output, tab_bar_spans,
         update_link_number_selection, write_clipboard_osc52,
     };
     use crate::config::LinkPickerLayout;
@@ -6917,6 +7025,253 @@ mod tests {
             numbered_tab_index(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE)),
             None
         );
+    }
+
+    fn tabbed_app(names: &[&str]) -> (super::App, Vec<tempfile::NamedTempFile>) {
+        let (mut app, _, file) = continuous_app();
+        let mut files = vec![file];
+        app.session.tabs[0].path = std::path::PathBuf::from(format!("/docs/{}", names[0]));
+        for (offset, name) in names.iter().enumerate().skip(1) {
+            let (mut other, _, other_file) = continuous_app();
+            let mut tab = other.session.tabs.pop().unwrap();
+            tab.document_id += offset as crate::pdf::DocumentId;
+            tab.path = std::path::PathBuf::from(format!("/docs/{name}"));
+            app.session.tabs.push(tab);
+            files.push(other_file);
+        }
+        let viewport = Viewport {
+            columns: 40,
+            rows: 20,
+            pixel_width: 400,
+            pixel_height: 200,
+            top: 1,
+            status_row: 21,
+        };
+        app.canvas_viewport = Some(viewport);
+        // The fixture's renderer is stopped, so every tab carries the frame
+        // a switch will ask for.
+        for (tab, file) in app.session.tabs.iter_mut().zip(&files) {
+            let revision = crate::synctex::DocumentRevision::read(file.path()).unwrap();
+            tab.page_count = 1;
+            tab.scroll_y = 0;
+            tab.cache.clear();
+            let key = tab.render_key(viewport, false, None);
+            tab.cache
+                .insert(key, continuous_frame(key, revision, false));
+        }
+        (app, files)
+    }
+
+    fn tab_names(app: &super::App) -> Vec<String> {
+        app.session
+            .tabs
+            .iter()
+            .map(|tab| tab.path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn mouse_at(
+        kind: crossterm::event::MouseEventKind,
+        column: u16,
+        row: u16,
+    ) -> crossterm::event::MouseEvent {
+        crossterm::event::MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn tab_bar_spans_match_drawn_labels_and_stop_at_the_edge() {
+        let paths = [
+            std::path::PathBuf::from("/docs/a.pdf"),
+            std::path::PathBuf::from("/docs/long-name.pdf"),
+            std::path::PathBuf::from("/docs/c.pdf"),
+        ];
+        let spans = tab_bar_spans(paths.iter().map(|path| path.as_path()), 80);
+        let labels: Vec<_> = spans.iter().map(|span| span.label.as_str()).collect();
+        assert_eq!(labels, [" 1:a.pdf ", " 2:long-name.pdf ", " 3:c.pdf "]);
+        let ranges: Vec<_> = spans.iter().map(|span| (span.start, span.end)).collect();
+        assert_eq!(ranges, [(0, 9), (9, 26), (26, 35)]);
+
+        let narrow = tab_bar_spans(paths.iter().map(|path| path.as_path()), 12);
+        assert_eq!(narrow.len(), 2);
+        assert_eq!((narrow[1].start, narrow[1].end), (9, 12));
+
+        let wide = [std::path::PathBuf::from("/docs/日本.pdf")];
+        let spans = tab_bar_spans(wide.iter().map(|path| path.as_path()), 80);
+        assert_eq!((spans[0].start, spans[0].end), (0, 12));
+    }
+
+    #[test]
+    fn reordered_tab_index_follows_the_moved_tab() {
+        // Moving tab 0 to slot 2 in [A, B, C] gives [B, C, A].
+        assert_eq!(reordered_tab_index(0, 0, 2), 2);
+        assert_eq!(reordered_tab_index(1, 0, 2), 0);
+        assert_eq!(reordered_tab_index(2, 0, 2), 1);
+        // Moving tab 2 to slot 0 gives [C, A, B].
+        assert_eq!(reordered_tab_index(2, 2, 0), 0);
+        assert_eq!(reordered_tab_index(0, 2, 0), 1);
+        assert_eq!(reordered_tab_index(1, 2, 0), 2);
+        // Tabs outside the moved range keep their slot.
+        assert_eq!(reordered_tab_index(3, 0, 2), 3);
+    }
+
+    #[test]
+    fn clicking_a_tab_selects_it_and_the_gaps_do_nothing() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let (mut app, _files) = tabbed_app(&["a.pdf", "b.pdf", "c.pdf"]);
+        let mut output = Vec::new();
+        // " 1:a.pdf " spans 0..9 and " 2:b.pdf " 9..18.
+        app.handle_mouse(
+            mouse_at(MouseEventKind::Down(MouseButton::Left), 9, 0),
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(app.session.active_tab, 1);
+        app.handle_mouse(
+            mouse_at(MouseEventKind::Down(MouseButton::Left), 8, 0),
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(app.session.active_tab, 0);
+        app.handle_mouse(
+            mouse_at(MouseEventKind::Down(MouseButton::Left), 39, 0),
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(app.session.active_tab, 0);
+    }
+
+    #[test]
+    fn tab_bar_clicks_are_ignored_while_a_prompt_owns_the_keys() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let (mut app, _files) = tabbed_app(&["a.pdf", "b.pdf"]);
+        app.goto_input = Some(String::new());
+        app.handle_mouse(
+            mouse_at(MouseEventKind::Down(MouseButton::Left), 10, 0),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(app.session.active_tab, 0);
+    }
+
+    #[test]
+    fn middle_click_closes_the_tab_under_the_pointer() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let (mut app, _files) = tabbed_app(&["a.pdf", "b.pdf", "c.pdf"]);
+        app.session.active_tab = 2;
+        let mut output = Vec::new();
+        app.handle_mouse(
+            mouse_at(MouseEventKind::Down(MouseButton::Middle), 0, 0),
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(tab_names(&app), ["b.pdf", "c.pdf"]);
+        assert_eq!(app.session.active_tab, 1, "c.pdf stays active");
+
+        app.handle_mouse(
+            mouse_at(MouseEventKind::Down(MouseButton::Middle), 9, 0),
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(tab_names(&app), ["b.pdf"]);
+        assert_eq!(app.session.active_tab, 0);
+    }
+
+    #[test]
+    fn middle_click_on_a_background_tab_keeps_the_active_render_state() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let (mut app, _files) = tabbed_app(&["a.pdf", "b.pdf", "c.pdf"]);
+        let pending_before = app.pending.len();
+        assert!(pending_before > 0);
+        app.handle_mouse(
+            mouse_at(MouseEventKind::Down(MouseButton::Middle), 20, 0),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(tab_names(&app), ["a.pdf", "b.pdf"]);
+        assert_eq!(app.session.active_tab, 0);
+        assert_eq!(app.pending.len(), pending_before);
+    }
+
+    #[test]
+    fn dragging_a_tab_reorders_it_and_keeps_it_active() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let (mut app, _files) = tabbed_app(&["a.pdf", "b.pdf", "c.pdf"]);
+        let mut output = Vec::new();
+        app.handle_mouse(
+            mouse_at(MouseEventKind::Down(MouseButton::Left), 1, 0),
+            &mut output,
+        )
+        .unwrap();
+        app.handle_mouse(
+            mouse_at(MouseEventKind::Drag(MouseButton::Left), 10, 0),
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(tab_names(&app), ["b.pdf", "a.pdf", "c.pdf"]);
+        // Leaving the bar mid-drag does not end the drag.
+        app.handle_mouse(
+            mouse_at(MouseEventKind::Drag(MouseButton::Left), 20, 5),
+            &mut output,
+        )
+        .unwrap();
+        app.handle_mouse(
+            mouse_at(MouseEventKind::Drag(MouseButton::Left), 20, 0),
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(tab_names(&app), ["b.pdf", "c.pdf", "a.pdf"]);
+        assert_eq!(app.session.active_tab, 2);
+        app.handle_mouse(
+            mouse_at(MouseEventKind::Up(MouseButton::Left), 20, 0),
+            &mut output,
+        )
+        .unwrap();
+        assert!(app.tab_drag.is_none());
+        app.handle_mouse(
+            mouse_at(MouseEventKind::Drag(MouseButton::Left), 1, 0),
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(tab_names(&app), ["b.pdf", "c.pdf", "a.pdf"]);
+    }
+
+    #[test]
+    fn releasing_during_a_pending_open_still_ends_the_drag() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let (mut app, _files) = tabbed_app(&["a.pdf", "b.pdf"]);
+        app.tab_drag = Some(app.tab().document_id);
+        app.session.pending_open = Some(super::session::PendingOpen::Selection {
+            document_id: 99,
+            path: std::path::PathBuf::from("/docs/new.pdf"),
+            view: None,
+        });
+        app.handle_mouse(
+            mouse_at(MouseEventKind::Up(MouseButton::Left), 0, 0),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(app.tab_drag.is_none());
+    }
+
+    #[test]
+    fn angle_brackets_move_the_active_tab() {
+        let (mut app, _files) = tabbed_app(&["a.pdf", "b.pdf", "c.pdf"]);
+        let mut output = Vec::new();
+        let shifted = |character| KeyEvent::new(KeyCode::Char(character), KeyModifiers::SHIFT);
+        app.handle_key(shifted('<'), &mut output).unwrap();
+        assert_eq!(tab_names(&app), ["a.pdf", "b.pdf", "c.pdf"]);
+        app.handle_key(shifted('>'), &mut output).unwrap();
+        assert_eq!(tab_names(&app), ["b.pdf", "a.pdf", "c.pdf"]);
+        assert_eq!(app.session.active_tab, 1);
+        app.handle_key(shifted('>'), &mut output).unwrap();
+        app.handle_key(shifted('>'), &mut output).unwrap();
+        assert_eq!(tab_names(&app), ["b.pdf", "c.pdf", "a.pdf"]);
+        assert_eq!(app.session.active_tab, 2);
     }
 
     #[test]
