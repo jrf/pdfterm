@@ -1933,7 +1933,7 @@ pub(super) fn draw_help_menu(frame: &mut RatatuiFrame, theme: Palette) {
         ("/ (pane)", "filter/new search"),
         ("Ctrl-b/f/d/u (pane)", "page results"),
         ("g / G (pane)", "first/last"),
-        ("] / [ · Tab/S-Tab", "next / previous tab"),
+        ("] / [ · Tab/S-Tab", "switch tabs"),
         ("Alt-1 … Alt-9", "select tab"),
         ("Click tab", "select (middle: close)"),
         ("Drag tab / { / }", "move tab"),

@@ -2905,6 +2905,7 @@ impl App {
             && mouse.kind == MouseEventKind::Drag(MouseButton::Left)
         {
             if mouse.row == 0
+                && self.tab_bar_shown()
                 && let Some(from) = self.tab_index(dragged)
                 && let Some(to) = self.drag_target(from, mouse.column)
             {
@@ -2912,9 +2913,7 @@ impl App {
             }
             return Ok(true);
         }
-        let bar_shown =
-            self.session.tabs.len() > 1 && self.viewport().is_ok_and(|viewport| viewport.top > 0);
-        if mouse.row != 0 || !bar_shown || keys_owned {
+        if mouse.row != 0 || !self.tab_bar_shown() || keys_owned {
             return Ok(false);
         }
         let tab = self.tab_at_column(mouse.column);
@@ -5260,7 +5259,7 @@ impl App {
     }
 
     fn draw_tab_bar(&self, output: &mut impl Write, columns: u16) -> io::Result<()> {
-        if self.session.tabs.len() < 2 {
+        if !self.tab_bar_shown() {
             return Ok(());
         }
         let theme = self.theme;
@@ -5298,6 +5297,12 @@ impl App {
         output.flush()
     }
 
+    /// The bar needs two tabs and a row of its own; in a one-row terminal
+    /// the status line takes row 0.
+    fn tab_bar_shown(&self) -> bool {
+        self.session.tabs.len() > 1 && self.viewport().is_ok_and(|viewport| viewport.top > 0)
+    }
+
     fn tab_bar_layout(&self, columns: u16) -> Vec<TabSpan> {
         tab_bar_spans(
             self.session.tabs.iter().map(|tab| tab.path.as_path()),
@@ -5318,7 +5323,18 @@ impl App {
     /// enters a neighbour could put that neighbour back under it and swap
     /// the pair again on the next motion event.
     fn drag_target(&self, from: usize, column: u16) -> Option<usize> {
-        let to = self.tab_at_column(column)?;
+        let columns = self.viewport().ok()?.columns;
+        let layout = self.tab_bar_layout(columns);
+        let column = usize::from(column);
+        // The empty bar after the last label stands for the last slot, since
+        // a fast drag may report no motion over that label.
+        let to = layout
+            .iter()
+            .position(|span| span.start <= column && column < span.end)
+            .or_else(|| {
+                let end = layout.last().map_or(0, |span| span.end);
+                (column >= end).then(|| self.session.tabs.len() - 1)
+            })?;
         if to == from {
             return None;
         }
@@ -5330,12 +5346,11 @@ impl App {
             .collect();
         let dragged = paths.remove(from);
         paths.insert(to, dragged);
-        let columns = self.viewport().ok()?.columns;
-        let column = usize::from(column);
-        // Past a long label the dragged tab may be clipped off the bar; it
-        // can then never sit under the pointer, so the move is taken as is.
+        // In the last slot the dragged label may be clipped, wholly or short
+        // of the pointer, so anywhere from its start onwards counts.
+        let last = to + 1 == self.session.tabs.len();
         match tab_bar_spans(paths.into_iter(), usize::from(columns)).get(to) {
-            Some(span) => (span.start <= column && column < span.end).then_some(to),
+            Some(span) => (span.start <= column && (column < span.end || last)).then_some(to),
             None => Some(to),
         }
     }
@@ -7388,6 +7403,98 @@ mod tests {
     }
 
     #[test]
+    fn a_fast_drag_past_the_last_tab_moves_it_to_the_end() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let (mut app, _files) = tabbed_app(&["a.pdf", "b.pdf"]);
+        let mut output = Vec::new();
+        app.handle_mouse(
+            mouse_at(MouseEventKind::Down(MouseButton::Left), 1, 0),
+            &mut output,
+        )
+        .unwrap();
+        // The terminal reports no motion over b.pdf, only the empty bar.
+        for column in [30, 31] {
+            app.handle_mouse(
+                mouse_at(MouseEventKind::Drag(MouseButton::Left), column, 0),
+                &mut output,
+            )
+            .unwrap();
+            assert_eq!(tab_names(&app), ["b.pdf", "a.pdf"]);
+            assert_eq!(app.session.active_tab, 1);
+        }
+    }
+
+    #[test]
+    fn dragging_onto_the_cell_a_wide_character_leaves_blank_moves_it() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let long = "abcdefghij日klmnopq本.pdf";
+        let (mut app, _files) = tabbed_app(&[long, "b.pdf"]);
+        app.canvas_viewport = app.canvas_viewport.map(|viewport| Viewport {
+            columns: 24,
+            ..viewport
+        });
+        let mut output = Vec::new();
+        app.handle_mouse(
+            mouse_at(MouseEventKind::Down(MouseButton::Left), 1, 0),
+            &mut output,
+        )
+        .unwrap();
+        // b.pdf shows only its ellipsis, in the last column; moved there, the
+        // long label stops a column short because 本 does not fit.
+        app.handle_mouse(
+            mouse_at(MouseEventKind::Drag(MouseButton::Left), 23, 0),
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(tab_names(&app), ["b.pdf", long]);
+    }
+
+    #[test]
+    fn a_drag_after_the_bar_is_hidden_moves_nothing() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let (mut app, _files) = tabbed_app(&["a.pdf", "b.pdf"]);
+        let mut output = Vec::new();
+        app.handle_mouse(
+            mouse_at(MouseEventKind::Down(MouseButton::Left), 1, 0),
+            &mut output,
+        )
+        .unwrap();
+        app.canvas_viewport = Some(one_row_viewport());
+        app.handle_mouse(
+            mouse_at(MouseEventKind::Drag(MouseButton::Left), 10, 0),
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(tab_names(&app), ["a.pdf", "b.pdf"]);
+    }
+
+    #[test]
+    fn a_hidden_bar_is_not_drawn_over_the_status_line() {
+        let (mut app, _files) = tabbed_app(&["a.pdf", "b.pdf"]);
+        app.canvas_viewport = Some(one_row_viewport());
+        let mut output = Vec::new();
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('}'), KeyModifiers::NONE),
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(tab_names(&app), ["b.pdf", "a.pdf"]);
+        let drawn = String::from_utf8_lossy(&output);
+        assert!(!drawn.contains("1:b.pdf"), "the bar is not drawn");
+    }
+
+    fn one_row_viewport() -> Viewport {
+        Viewport {
+            columns: 40,
+            rows: 1,
+            pixel_width: 400,
+            pixel_height: 10,
+            top: 0,
+            status_row: 0,
+        }
+    }
+
+    #[test]
     fn tab_labels_carry_no_control_characters() {
         let spans = super::tab_bar_spans(
             [
@@ -7423,21 +7530,23 @@ mod tests {
     }
 
     #[test]
-    fn help_keeps_the_existing_tab_keys_on_screen_at_108_by_29() {
-        let area = Rect::new(0, 0, 108, 29);
-        let mut terminal =
-            Terminal::new(TestBackend::new(area.width, area.height)).expect("test terminal");
-        terminal
-            .draw(|frame| super::picker::draw_help_menu(frame, crate::theme::TOKYO_NIGHT_MOON))
-            .expect("draw help");
-        let buffer = terminal.backend().buffer();
-        let rendered: String = (0..area.height)
-            .flat_map(|y| (0..area.width).map(move |x| buffer[(x, y)].symbol().to_string()))
-            .collect();
-        // The mouse rows come last, so a short terminal clips them before
+    fn help_keeps_the_existing_tab_keys_on_screen_on_small_terminals() {
+        // The mouse rows come last, so a small terminal clips them before
         // any key the help listed already.
-        for key in ["Alt-1 … Alt-9", "] / [ · Tab/S-Tab"] {
-            assert!(rendered.contains(key), "{key} is drawn");
+        for (width, height) in [(108, 29), (76, 37)] {
+            let area = Rect::new(0, 0, width, height);
+            let mut terminal =
+                Terminal::new(TestBackend::new(area.width, area.height)).expect("test terminal");
+            terminal
+                .draw(|frame| super::picker::draw_help_menu(frame, crate::theme::TOKYO_NIGHT_MOON))
+                .expect("draw help");
+            let buffer = terminal.backend().buffer();
+            let rendered: String = (0..area.height)
+                .flat_map(|y| (0..area.width).map(move |x| buffer[(x, y)].symbol().to_string()))
+                .collect();
+            for key in ["Alt-1 … Alt-9", "] / [ · Tab/S-Tab"] {
+                assert!(rendered.contains(key), "{key} is drawn at {width}x{height}");
+            }
         }
     }
 
