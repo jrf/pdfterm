@@ -3609,6 +3609,9 @@ impl App {
     }
 
     fn handle_key(&mut self, key: KeyEvent, output: &mut impl Write) -> Result<bool, AppError> {
+        // Any key ends a tab drag, so a prompt or picker opened and closed
+        // while the button is held cannot leave a stale drag behind.
+        self.tab_drag = None;
         let key = normalize_shifted_key(key);
         if self.search_picker.is_some() {
             self.handle_search_picker_key(key, output)?;
@@ -7335,6 +7338,32 @@ mod tests {
         .unwrap();
         assert_eq!(tab_names(&app), ["a.pdf", "b.pdf"]);
         assert!(app.tab_drag.is_none());
+    }
+
+    #[test]
+    fn a_key_press_mid_drag_ends_the_drag() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let (mut app, _files) = tabbed_app(&["a.pdf", "b.pdf"]);
+        let mut output = Vec::new();
+        app.handle_mouse(
+            mouse_at(MouseEventKind::Down(MouseButton::Left), 1, 0),
+            &mut output,
+        )
+        .unwrap();
+        // Open and close the go-to prompt without moving the pointer.
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char(':'), KeyModifiers::NONE),
+            &mut output,
+        )
+        .unwrap();
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut output)
+            .unwrap();
+        app.handle_mouse(
+            mouse_at(MouseEventKind::Drag(MouseButton::Left), 10, 0),
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(tab_names(&app), ["a.pdf", "b.pdf"]);
     }
 
     #[test]
