@@ -2912,7 +2912,9 @@ impl App {
             }
             return Ok(true);
         }
-        if mouse.row != 0 || self.session.tabs.len() < 2 || keys_owned {
+        let bar_shown =
+            self.session.tabs.len() > 1 && self.viewport().is_ok_and(|viewport| viewport.top > 0);
+        if mouse.row != 0 || !bar_shown || keys_owned {
             return Ok(false);
         }
         let tab = self.tab_at_column(mouse.column);
@@ -5330,10 +5332,12 @@ impl App {
         paths.insert(to, dragged);
         let columns = self.viewport().ok()?.columns;
         let column = usize::from(column);
-        tab_bar_spans(paths.into_iter(), usize::from(columns))
-            .get(to)
-            .filter(|span| span.start <= column && column < span.end)
-            .map(|_| to)
+        // Past a long label the dragged tab may be clipped off the bar; it
+        // can then never sit under the pointer, so the move is taken as is.
+        match tab_bar_spans(paths.into_iter(), usize::from(columns)).get(to) {
+            Some(span) => (span.start <= column && column < span.end).then_some(to),
+            None => Some(to),
+        }
     }
 
     fn reset_render_state(&mut self) {
@@ -5854,7 +5858,8 @@ fn tab_bar_spans<'a>(paths: impl Iterator<Item = &'a Path>, columns: usize) -> V
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy())
-            .unwrap_or_else(|| path.to_string_lossy());
+            .unwrap_or_else(|| path.to_string_lossy())
+            .replace(char::is_control, "?");
         let available = columns.saturating_sub(used);
         if available == 0 {
             break;
@@ -7338,6 +7343,102 @@ mod tests {
         .unwrap();
         assert_eq!(tab_names(&app), ["a.pdf", "b.pdf"]);
         assert!(app.tab_drag.is_none());
+    }
+
+    #[test]
+    fn dragging_right_past_a_clipped_tab_moves_it() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let (mut app, _files) =
+            tabbed_app(&["a.pdf", "a-detailed-proof-of-the-main-theorem-v2.pdf"]);
+        let mut output = Vec::new();
+        app.handle_mouse(
+            mouse_at(MouseEventKind::Down(MouseButton::Left), 1, 0),
+            &mut output,
+        )
+        .unwrap();
+        // Moved right, the long label fills the bar and a.pdf is clipped off.
+        app.handle_mouse(
+            mouse_at(MouseEventKind::Drag(MouseButton::Left), 30, 0),
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(
+            tab_names(&app),
+            ["a-detailed-proof-of-the-main-theorem-v2.pdf", "a.pdf"]
+        );
+        assert_eq!(app.session.active_tab, 1);
+        app.handle_mouse(
+            mouse_at(MouseEventKind::Drag(MouseButton::Left), 31, 0),
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(
+            app.session.active_tab, 1,
+            "no swap back while over the long tab"
+        );
+        app.handle_mouse(
+            mouse_at(MouseEventKind::Drag(MouseButton::Left), 2, 0),
+            &mut output,
+        )
+        .unwrap();
+        assert_eq!(
+            tab_names(&app),
+            ["a.pdf", "a-detailed-proof-of-the-main-theorem-v2.pdf"]
+        );
+    }
+
+    #[test]
+    fn tab_labels_carry_no_control_characters() {
+        let spans = super::tab_bar_spans(
+            [
+                std::path::Path::new("/docs/a\tb.pdf"),
+                std::path::Path::new("/docs/b.pdf"),
+            ]
+            .into_iter(),
+            80,
+        );
+        assert_eq!(spans[0].label, " 1:a?b.pdf ");
+        assert_eq!(spans[1].start, spans[0].end);
+    }
+
+    #[test]
+    fn a_bar_row_taken_by_the_status_line_ignores_tab_clicks() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let (mut app, _files) = tabbed_app(&["a.pdf", "b.pdf"]);
+        // A one-row terminal: the status line overwrites the bar.
+        app.canvas_viewport = Some(Viewport {
+            columns: 40,
+            rows: 1,
+            pixel_width: 400,
+            pixel_height: 10,
+            top: 0,
+            status_row: 0,
+        });
+        app.handle_mouse(
+            mouse_at(MouseEventKind::Down(MouseButton::Middle), 1, 0),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(tab_names(&app), ["a.pdf", "b.pdf"]);
+    }
+
+    #[test]
+    fn help_keeps_the_existing_tab_keys_on_screen_at_108_by_29() {
+        let area = Rect::new(0, 0, 108, 29);
+        let mut terminal =
+            Terminal::new(TestBackend::new(area.width, area.height)).expect("test terminal");
+        terminal
+            .draw(|frame| super::picker::draw_help_menu(frame, crate::theme::TOKYO_NIGHT_MOON))
+            .expect("draw help");
+        let buffer = terminal.backend().buffer();
+        let rendered: String = (0..area.height)
+            .flat_map(|y| (0..area.width).map(move |x| buffer[(x, y)].symbol().to_string()))
+            .collect();
+        // The mouse rows come last, so a short terminal clips them before
+        // any key the help listed already.
+        for key in ["Alt-1 … Alt-9", "] / [ · Tab/S-Tab"] {
+            assert!(rendered.contains(key), "{key} is drawn");
+        }
     }
 
     #[test]
