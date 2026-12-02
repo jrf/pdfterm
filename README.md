@@ -50,7 +50,7 @@ Press `?` for the full list in the viewer.
 | `Enter` / `L` | Link list / link list with highlights |
 | `b` | Back from the last internal link |
 | `f` | New tab |
-| `Tab` / `Shift-Tab` | Next / previous tab |
+| `Tab` / `Shift-Tab`, `]` / `[` | Next / previous tab |
 | `Alt-1` … `Alt-9` | Jump to a tab |
 | Click / middle-click a tab | Select / close it |
 | Drag a tab, `<` / `>` | Move the tab left / right |

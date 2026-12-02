@@ -1934,6 +1934,7 @@ pub(super) fn draw_help_menu(frame: &mut RatatuiFrame, theme: Palette) {
         ("Ctrl-b/f/d/u (pane)", "page results"),
         ("g / G (pane)", "first/last"),
         ("Tab / Shift-Tab", "switch tabs"),
+        ("] / [", "next / previous tab"),
         ("Alt-1 … Alt-9", "select tab"),
         ("Click tab", "select tab"),
         ("Middle-click tab", "close tab"),

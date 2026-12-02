@@ -3684,8 +3684,8 @@ impl App {
                 let active = self.session.active_tab;
                 self.move_tab(active, active + 1, output)?
             }
-            KeyCode::Tab => self.switch_tab(1, output)?,
-            KeyCode::BackTab => self.switch_tab(-1, output)?,
+            KeyCode::Tab | KeyCode::Char(']') => self.switch_tab(1, output)?,
+            KeyCode::BackTab | KeyCode::Char('[') => self.switch_tab(-1, output)?,
             KeyCode::Char('+' | '=') => self.zoom_in(output)?,
             KeyCode::Char('-' | '_') => self.zoom_out(output)?,
             KeyCode::Char('0') => self.reset_zoom(output)?,
@@ -7368,6 +7368,18 @@ mod tests {
         )
         .unwrap();
         assert!(app.tab_drag.is_none());
+    }
+
+    #[test]
+    fn square_brackets_select_the_previous_and_next_tab() {
+        let (mut app, _files) = tabbed_app(&["a.pdf", "b.pdf", "c.pdf"]);
+        let mut output = Vec::new();
+        let plain = |character| KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE);
+        app.handle_key(plain(']'), &mut output).unwrap();
+        assert_eq!(app.session.active_tab, 1);
+        app.handle_key(plain('['), &mut output).unwrap();
+        app.handle_key(plain('['), &mut output).unwrap();
+        assert_eq!(app.session.active_tab, 2, "wraps like Tab / Shift-Tab");
     }
 
     #[test]
