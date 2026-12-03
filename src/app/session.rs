@@ -488,6 +488,54 @@ impl App {
         Ok(false)
     }
 
+    pub(super) fn close_tab(
+        &mut self,
+        index: usize,
+        output: &mut impl Write,
+    ) -> Result<(), AppError> {
+        if index == self.session.active_tab {
+            // The tab bar is only shown with two or more tabs, so this never exits.
+            self.close_current(output)?;
+            return Ok(());
+        }
+        if index >= self.session.tabs.len() || self.session.pending_open.is_some() {
+            return Ok(());
+        }
+        let removed = self.session.tabs.remove(index);
+        self.clear_document_flash(removed.document_id);
+        self.worker.close(removed.document_id);
+        self.pending
+            .retain(|key, _| key.document_id != removed.document_id);
+        if index < self.session.active_tab {
+            self.session.active_tab -= 1;
+        }
+        if self.session.tabs.len() == 1 {
+            // The tab bar disappears and the page moves up a row.
+            self.reset_render_state();
+            self.request_current(output)
+        } else {
+            self.draw_tab_bar(output, self.viewport()?.columns)?;
+            Ok(())
+        }
+    }
+
+    pub(super) fn move_tab(
+        &mut self,
+        from: usize,
+        to: usize,
+        output: &mut impl Write,
+    ) -> Result<(), AppError> {
+        let len = self.session.tabs.len();
+        if from == to || from >= len || to >= len {
+            return Ok(());
+        }
+        let tab = self.session.tabs.remove(from);
+        self.session.tabs.insert(to, tab);
+        self.session.active_tab = reordered_tab_index(self.session.active_tab, from, to);
+        self.draw_tab_bar(output, self.viewport()?.columns)?;
+        Ok(())
+    }
+
     pub(super) fn tab(&self) -> &Tab {
         &self.session.tabs[self.session.active_tab]
     }
