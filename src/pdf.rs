@@ -4750,24 +4750,23 @@ fn load_pdfium(library: Option<&Path>) -> Result<Pdfium, String> {
     if library.is_none() && BOUND.get().is_some() {
         return Ok(Pdfium::default());
     }
-    let path = match library {
-        Some(path) => path.to_path_buf(),
-        None => crate::embedded_pdfium::materialize().map_err(|error| {
-            format!("could not extract embedded PDFium to the user cache: {error}")
-        })?,
-    };
-    let pdfium = match Pdfium::bind_to_library(&path) {
-        Ok(bindings) => Pdfium::new(bindings),
-        Err(PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => Pdfium::default(),
-        Err(error) => {
-            return Err(format!(
-                "could not load PDFium from {}: {error}",
-                path.display()
-            ));
-        }
+    let pdfium = match library {
+        Some(path) => bind_pdfium(path)?,
+        None => crate::embedded_pdfium::load(bind_pdfium)?,
     };
     let _ = BOUND.set(());
     Ok(pdfium)
+}
+
+fn bind_pdfium(path: &Path) -> Result<Pdfium, String> {
+    match Pdfium::bind_to_library(path) {
+        Ok(bindings) => Ok(Pdfium::new(bindings)),
+        Err(PdfiumError::PdfiumLibraryBindingsAlreadyInitialized) => Ok(Pdfium::default()),
+        Err(error) => Err(format!(
+            "could not load PDFium from {}: {error}",
+            path.display()
+        )),
+    }
 }
 
 #[cfg(test)]
